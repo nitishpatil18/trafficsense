@@ -2,13 +2,15 @@
   "summary": {
     "controller": "fixed",
     "duration_sec": 3573,
-    "unique_vehicles_seen": 1200,
     "vehicles_arrived": 1200,
-    "avg_active_vehicles": 433.07,
-    "avg_total_queue": 384.0,
     "avg_wait_time_sec": 1204.55,
     "avg_travel_time_sec": 1316.34,
-    "completed_trips": 1200
+    "avg_depart_delay_sec": 245.68,
+    "completed_trips": 1200,
+    "sumo_version": "SUMO 1.26.0",
+    "unique_vehicles_seen": 1200,
+    "avg_active_vehicles": 433.07,
+    "avg_total_queue": 384.0
   },
   "timeline": [
     {

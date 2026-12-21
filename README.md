@@ -1,77 +1,98 @@
 # TrafficSense
 
-an intelligent transport system that integrates real-time computer-vision-based vehicle perception with adaptive traffic signal control, on a single backend, with one operator dashboard.
+a traffic management prototype with two parts on one backend and one dashboard: a computer-vision pipeline that counts vehicles, estimates their speed and flags incidents from video, and a sumo simulation that compares fixed-timer signal control against a simple adaptive rule.
 
-**headline results:**
-- **+46.2%** average wait-time reduction vs fixed-timer baseline on a synthetic 4-way junction with asymmetric demand
-- **+16.0%** wait-time reduction on a real bengaluru intersection (ms ramaiah road, mathikere) extracted from openstreetmap
-
-both numbers are from SUMO's official tripinfo output, reproducible with seed 42.
+[![ci](https://github.com/nitishpatil18/trafficsense/actions/workflows/ci.yml/badge.svg)](https://github.com/nitishpatil18/trafficsense/actions/workflows/ci.yml)
 
 ---
 
-## what this does
+## results
+
+the adaptive rule beats the fixed timer on average, but by much less and much less reliably than a single run suggests.
+
+**synthetic 4-way junction, 10 sumo seeds** (same demand, different driver-behaviour noise, sumo 1.26.0):
+
+| metric | adaptive vs fixed |
+|---|---|
+| average wait time | +23.1% mean, sd 19.1, range -16.7% to +47.8% |
+| average travel time | +16.0% mean, sd 16.3 |
+
+one of ten seeds made the adaptive controller worse. the +46.2% in the committed logs (`fixed_log.json`, `adaptive_log.json`) is a single run with sumo's default seed, the best case of that spread and not the typical one.
+
+**real bengaluru junction (from openstreetmap), traffic level sweep, one seed each:**
+
+| vehicles in 600 s | wait fixed → adaptive | change |
+|---|---|---|
+| 1200 | 1388.4 s → 1068.0 s | +23.1% |
+| 600 | 15.1 s → 13.3 s | +11.7% |
+| 300 | 2.7 s → 2.6 s | +2.2% |
+| 150 | 1.7 s → 1.6 s | +9.8% |
+
+read this with care:
+
+- the 1200 vehicle scenario (the one behind the committed `+16.0%`) is oversaturated. average wait is about 20 minutes and vehicles queue outside the network before they can enter. it measures behaviour in gridlock, not normal traffic.
+- at normal loads the waits are a few seconds for both controllers, so the percentages are large ratios of tiny numbers.
+- the baseline is the program sumo's netconvert generates by default (42 s green per axis, 3 s yellow). it is not tuned to the demand, so it is a weak baseline.
+- the numbers depend on the sumo version. the committed logs and the tables above come from sumo 1.26.0, the version pinned in `uv.lock`. the synthetic junction under sumo 1.29.0 gives +15.6% for the same single run.
+- the sweep uses one seed per traffic level. treat it as a trend, not a measurement.
+
+all results are saved with the sumo version in `src/signals/benchmark_seeds.json` and `benchmark_sweep.json`.
+
+---
+
+## what it does
 
 | layer | what it does |
 |---|---|
-| perception | detects vehicles (yolov8s) + assigns persistent ids (bytetrack) + estimates per-vehicle speed + counts directional flow + flags incidents (stopped, sudden-brake) |
-| control | runs a sumo simulation of a signalised junction; compares fixed-timer baseline against a webster-style adaptive controller |
-| integration | when a HIGH-severity incident is detected by the vision pipeline, the system automatically preempts the relevant signal phase |
-| dashboard | live operator ui showing the annotated video, kpis, incident log, signal state, queue depth, and the headline comparison number |
+| perception | yolov8s detection, bytetrack ids, per-vehicle speed from pixel motion, directional counting across a line, rule-based incident flags (stopped, sudden brake) |
+| control | sumo simulation of a signalised junction, fixed timer vs a queue-threshold adaptive controller |
+| integration | a HIGH severity incident asks the signal for an emergency green on one axis (demo mapping, see limitations) |
+| dashboard | live video, kpis, incident log, signal state, queue depth, and the benchmark comparison |
+
+### the adaptive rule
+
+it is a threshold rule, not webster's formula and not a learned policy. every second, on a green phase:
+
+- end the green if it has run 50 s (maximum green), or
+- end it if it has run at least 10 s (minimum green), the other axis has at least 3 halted vehicles, and the other axis has more than 1.5 times the halted vehicles of the axis that has green.
+
+the rule lives in `src/signals/controllers.py` (`should_switch`) and is shared by the benchmark and the live dashboard.
 
 ---
 
 ## stack
 
-- **backend:** python 3.11, fastapi, ultralytics (yolov8), opencv, eclipse-sumo + traci
-- **frontend:** vite, react 18, tailwind css 3, recharts
-- **simulation:** sumo 1.26
-- **package management:** uv (python), npm (node)
-
-runs end-to-end on a single laptop, cpu only, no gpu required.
+- backend: python 3.11, fastapi, ultralytics (yolov8), opencv, eclipse-sumo and traci
+- frontend: vite, react 18, tailwind css 3, recharts
+- package management: uv (python), npm (node)
+- runs on a laptop cpu, no gpu needed
 
 ---
 
 ## quick start
-
-### prerequisites
-
-```bash
-# uv (python package manager)
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# node (for the dashboard)
-# install from https://nodejs.org or via brew: brew install node
-```
 
 ### setup
 
 ```bash
 git clone https://github.com/nitishpatil18/trafficsense.git
 cd trafficsense
-
-# install python deps
 uv sync
-
-# install dashboard deps
 cd dashboard && npm install && cd ..
 ```
 
-### download the test video
+### video, weights and calibration
 
-place any traffic video at `data/videos/traffic_sample.mp4`. for the included calibration to work, an overhead cctv-style clip works best.
+the video, weights and calibration are not in the repo.
 
-### one-time calibration
+1. put a traffic video at `data/videos/traffic_sample.mp4`. an overhead cctv-style clip works best.
+2. weights: put `yolov8s.pt` in `models/`. if it is missing, ultralytics downloads `yolov8s.pt` on first start.
+3. calibrate once:
 
 ```bash
 uv run python src/detection/calibrate.py
 ```
 
-a window appears. click 4 points:
-1-2. across a road feature whose real distance you know (e.g. one lane width, then enter 3.5)
-3-4. across the road to draw a counting line
-
-saves `outputs/calibration.json`.
+a window opens. click two points on the road whose real distance you know and enter it in meters (a lane width is about 3.5), then click two points to draw the counting line. it writes `outputs/calibration.json`, which the server reads. to calibrate another clip: `--video path.mp4 --out path.json`.
 
 ### run the backend
 
@@ -79,22 +100,24 @@ saves `outputs/calibration.json`.
 PYTHONPATH=src/detection uv run uvicorn server:app --host 0.0.0.0 --port 8000
 ```
 
-### run the dashboard
+if the video or calibration is missing, the api still starts. `/health` and `/summary` then report the reason instead of waiting forever.
 
-in a second terminal:
+### run the dashboard
 
 ```bash
 cd dashboard
 npm run dev
 ```
 
-open <http://localhost:5173> in a browser.
+open <http://localhost:5173>. the dashboard expects the api at `localhost:8000`.
 
 ---
 
-## reproducing the signal-control benchmark
+## reproducing the benchmarks
 
-### synthetic 4-way junction
+sumo must match the pinned version to reproduce the committed numbers exactly (`uv sync` installs 1.26.0).
+
+### single run (what the committed logs hold)
 
 ```bash
 uv run python src/signals/run_fixed.py
@@ -102,25 +125,39 @@ uv run python src/signals/run_adaptive.py
 uv run python src/signals/compare.py
 ```
 
-expected output: `+46.2%` wait-time reduction.
+for the real junction put `NETWORK=network_real` in front of the two run commands.
 
-### real bengaluru intersection
+### spread over seeds, and traffic level sweep
 
 ```bash
-# regenerate traffic demand
-RANDOMTRIPS=$(uv run python -c "import os, sumo; print(os.path.join(os.path.dirname(sumo.__file__), 'tools', 'randomTrips.py'))")
+uv run python src/signals/benchmark.py seeds           # synthetic junction, 10 seeds
+uv run python src/signals/benchmark.py sweep           # real junction, 1200 / 600 / 300 / 150 vehicles
+```
+
+### regenerating the real junction demand
+
+`network_real/routes.rou.xml` was made with sumo's `randomTrips.py` (demand seed 42). the command below regenerates the same file. run it from a scratch directory, because the tool also writes a `trips.trips.xml` into the current directory.
+
+```bash
+RANDOMTRIPS=$(uv run python -c "import os, sumo; print(os.path.join(sumo.SUMO_HOME, 'tools', 'randomTrips.py'))")
 uv run python "$RANDOMTRIPS" \
   -n src/signals/network_real/intersection.net.xml \
   -e 600 -p 0.5 --fringe-factor 5 \
   --route-file src/signals/network_real/routes.rou.xml \
   --validate --seed 42
-
-# run benchmarks
-NETWORK=network_real uv run python src/signals/run_fixed.py
-NETWORK=network_real uv run python src/signals/run_adaptive.py
 ```
 
-results saved to `src/signals/fixed_log_real.json` and `adaptive_log_real.json`.
+---
+
+## tests
+
+```bash
+uv run pytest
+```
+
+the tests cover the switching rule, the incident detector, the benchmark helpers, calibration maths, the api (with the background workers off) and short end-to-end sumo runs. they do not need torch, a video or the dashboard. the end-to-end tests skip themselves when sumo is not installed. the vision pipeline itself (`pipeline_stream.py`) needs torch and a video, so it is not covered by tests.
+
+ci runs the tests and builds the dashboard on every push.
 
 ---
 
@@ -129,30 +166,30 @@ results saved to `src/signals/fixed_log_real.json` and `adaptive_log_real.json`.
 ```
 trafficsense/
 ├── src/
-│   ├── detection/                    # cv pipeline + fastapi server
-│   │   ├── pipeline_stream.py        # streaming yolov8 + bytetrack pipeline
-│   │   ├── incidents.py              # rule-based incident detector
-│   │   ├── server.py                 # fastapi server (rest + ws + mjpeg)
-│   │   ├── calibrate.py              # interactive calibration tool
-│   │   └── pipeline.py               # standalone offline pipeline
-│   │
-│   └── signals/                      # sumo signal control
-│       ├── sumo_stream.py            # live sumo runner for dashboard
-│       ├── run_fixed.py              # fixed-timer baseline benchmark
-│       ├── run_adaptive.py           # adaptive controller benchmark
-│       ├── compare.py                # benchmark comparison
-│       ├── network/                  # synthetic 4-way junction
-│       └── network_real/             # real bengaluru osm network
-│
-├── dashboard/                        # react frontend
-│   ├── src/App.jsx                   # main dashboard component
-│   └── ...
-│
-├── data/videos/                      # input videos (gitignored)
-├── models/                           # yolo weights (gitignored)
-├── outputs/                          # runtime artefacts, calibration json
-└── README.md
+│   ├── detection/
+│   │   ├── pipeline_stream.py    streaming yolov8 + bytetrack pipeline
+│   │   ├── incidents.py          rule-based incident detector
+│   │   ├── server.py             fastapi server (rest, websocket, mjpeg)
+│   │   ├── calibrate.py          interactive calibration tool
+│   │   └── pipeline.py           standalone offline pipeline
+│   └── signals/
+│       ├── controllers.py        the adaptive switching rule
+│       ├── simtools.py           shared sumo helpers
+│       ├── run_fixed.py          fixed-timer run
+│       ├── run_adaptive.py       adaptive run
+│       ├── benchmark.py          multi-seed and traffic-level benchmarks
+│       ├── compare.py            prints the committed single-run comparison
+│       ├── sumo_stream.py        live sumo runner for the dashboard
+│       ├── network/              synthetic 4-way junction
+│       └── network_real/         real bengaluru junction (osm)
+├── dashboard/                    react frontend
+├── tests/
+├── data/videos/                  input videos (gitignored)
+├── models/                       yolo weights (gitignored)
+└── outputs/                      calibration and runtime files (gitignored)
 ```
+
+`detect_video.py`, `track_video.py`, `speed_count.py` and `test_setup.py` in `src/detection/` are the earlier step-by-step scripts the pipeline was built from.
 
 ---
 
@@ -160,40 +197,41 @@ trafficsense/
 
 | endpoint | method | purpose |
 |---|---|---|
-| `/summary` | GET | current perception kpis |
+| `/health` | GET | api status and any pipeline start-up error |
+| `/summary` | GET | current perception kpis (503 with a reason if the pipeline is not running) |
 | `/events` | GET | recent incident events |
-| `/frame.jpg` | GET | latest annotated frame (jpeg) |
-| `/stream.mjpg` | GET | persistent mjpeg video stream |
-| `/ws/stream` | WS | live json updates over websocket |
+| `/frame.jpg` | GET | latest annotated frame |
+| `/stream.mjpg` | GET | mjpeg video stream |
+| `/ws/stream` | WS | live json updates |
 | `/signal/state` | GET | live sumo phase, queues, switch count |
-| `/signal/comparison` | GET | benchmark numbers (synthetic + bengaluru) |
-| `/signal/preempt` | POST | manually trigger emergency green |
+| `/signal/comparison` | GET | the committed single-run benchmark numbers |
+| `/signal/preempt` | POST | request an emergency green (`direction=NS` or `EW`) |
 | `/debug/fake_incident` | POST | inject a synthetic HIGH incident |
+
+set `TRAFFICSENSE_WORKERS=0` to start the api without the vision and sumo threads.
 
 ---
 
-## limitations (honest)
+## limitations
 
-- detection accuracy is qualitative on the test clip; mAP on labelled indian traffic data was not computed.
-- camera calibration is a single meters-per-pixel scalar, not a 4-point homography; speeds far from the calibration point are approximate.
-- incident thresholds are tuned for one scene; production deployment would auto-tune.
-- adaptive controller is rule-based webster-style, not learned (deep RL was scoped out).
-- real-network result adapts only one junction; multi-junction coordination is future work.
-- the cv→signal trigger uses synthetic injection in the demo because a public-domain indian clip with the exact speed regime our thresholds expect could not be obtained.
-
-these limitations are detailed in the final report (chapter 8).
+- detection quality was judged by eye on the test clip. no map was computed on labelled traffic data.
+- speed uses one meters-per-pixel scalar, not a homography, so speeds away from the calibration spot are approximate.
+- incident thresholds were tuned on one scene. severity is set when a drop first crosses the threshold, so a brake that builds over several frames is reported as MEDIUM.
+- the cv to signal link is a demonstration. the video and the sumo junction are unrelated, and a HIGH incident in the left half of the frame asks for NS green while the right half asks for EW green. it is not tied to any real road geometry.
+- the adaptive controller is a hand-written threshold rule on one junction. there is no learning and no coordination between junctions.
+- the benchmark results are sensitive to the sumo version, the seed and the traffic level, as shown above.
+- the dashboard does not use authentication and the api allows any origin. do not expose it on a public network.
 
 ---
 
 ## future work
 
-- multi-junction coordinated control
-- homographic camera calibration (4-point)
-- fine-tune yolov8s on the indian driving dataset
-- live rtsp/cctv ingestion
-- deep reinforcement learning controller
-- multi-camera fusion in world coordinates
-- edge deployment on nvidia jetson or apple neural engine
+- tune the fixed baseline (webster or a demand-matched cycle) so the comparison is fairer
+- more seeds per traffic level, and several junctions
+- homography camera calibration
+- fine-tune yolov8s on indian road data
+- rtsp/cctv ingestion
+- a learned controller
 
 ---
 
@@ -202,22 +240,21 @@ these limitations are detailed in the final report (chapter 8).
 | name | usn |
 |---|---|
 | nitish patil | 1MS23CI079 |
-| pramod mg | — |
-| satyan torushe | — |
+| pramod mg | |
+| satyan torushe | |
 
-**institution:** ramaiah institute of technology, bengaluru
-**department:** computer science engineering (ai & ml)
-**team code:** CI39
-**academic year:** 2025–2026
+institution: ramaiah institute of technology, bengaluru
+department: computer science engineering (ai & ml)
+team code: CI39
 
 ---
 
 ## license
 
-mit. see `LICENSE` for details. (open-source dependencies retain their own licences; SUMO is EPL-2.0.)
+mit, see `LICENSE`. open-source dependencies keep their own licences (sumo is epl-2.0).
 
 ---
 
 ## acknowledgements
 
-built on top of: [eclipse sumo](https://eclipse.dev/sumo/), [ultralytics yolov8](https://github.com/ultralytics/ultralytics), [bytetrack](https://github.com/ifzhang/ByteTrack), [fastapi](https://fastapi.tiangolo.com), [react](https://react.dev), [tailwind css](https://tailwindcss.com), [recharts](https://recharts.org).
+built on [eclipse sumo](https://eclipse.dev/sumo/), [ultralytics yolov8](https://github.com/ultralytics/ultralytics), [bytetrack](https://github.com/ifzhang/ByteTrack), [fastapi](https://fastapi.tiangolo.com), [react](https://react.dev), [tailwind css](https://tailwindcss.com) and [recharts](https://recharts.org).

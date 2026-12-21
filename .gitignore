@@ -20,4 +20,9 @@ node_modules/
 dashboard/node_modules/
 dashboard/dist/
 dashboard/.vite/
-package-lock.jsontrips.trips.xml
+
+# sumo scratch files written by randomTrips
+trips.trips.xml
+**/trips.trips.xml
+src/signals/network_real/test_trips.xml
+/package-lock.json

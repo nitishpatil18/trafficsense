@@ -1,0 +1,70 @@
+{
+  "mode": "sweep",
+  "network": "network_real",
+  "runs": [
+    {
+      "seed": 1,
+      "sumo_version": "SUMO 1.26.0",
+      "fixed_avg_wait_time_sec": 1388.42,
+      "adaptive_avg_wait_time_sec": 1068.01,
+      "fixed_avg_travel_time_sec": 1506.66,
+      "adaptive_avg_travel_time_sec": 1175.64,
+      "fixed_avg_depart_delay_sec": 291.81,
+      "adaptive_avg_depart_delay_sec": 214.33,
+      "fixed_duration_sec": 3779,
+      "adaptive_duration_sec": 3070,
+      "wait_improvement_pct": 23.08,
+      "travel_improvement_pct": 21.97,
+      "period_sec": 0.5,
+      "vehicles": 1200
+    },
+    {
+      "seed": 1,
+      "sumo_version": "SUMO 1.26.0",
+      "fixed_avg_wait_time_sec": 15.09,
+      "adaptive_avg_wait_time_sec": 13.33,
+      "fixed_avg_travel_time_sec": 67.47,
+      "adaptive_avg_travel_time_sec": 65.28,
+      "fixed_avg_depart_delay_sec": 0.51,
+      "adaptive_avg_depart_delay_sec": 0.58,
+      "fixed_duration_sec": 709,
+      "adaptive_duration_sec": 712,
+      "wait_improvement_pct": 11.66,
+      "travel_improvement_pct": 3.25,
+      "period_sec": 1,
+      "vehicles": 600
+    },
+    {
+      "seed": 1,
+      "sumo_version": "SUMO 1.26.0",
+      "fixed_avg_wait_time_sec": 2.67,
+      "adaptive_avg_wait_time_sec": 2.61,
+      "fixed_avg_travel_time_sec": 51.15,
+      "adaptive_avg_travel_time_sec": 51.15,
+      "fixed_avg_depart_delay_sec": 0.17,
+      "adaptive_avg_depart_delay_sec": 0.14,
+      "fixed_duration_sec": 673,
+      "adaptive_duration_sec": 672,
+      "wait_improvement_pct": 2.25,
+      "travel_improvement_pct": 0.0,
+      "period_sec": 2,
+      "vehicles": 300
+    },
+    {
+      "seed": 1,
+      "sumo_version": "SUMO 1.26.0",
+      "fixed_avg_wait_time_sec": 1.74,
+      "adaptive_avg_wait_time_sec": 1.57,
+      "fixed_avg_travel_time_sec": 50.65,
+      "adaptive_avg_travel_time_sec": 50.43,
+      "fixed_avg_depart_delay_sec": 0.12,
+      "adaptive_avg_depart_delay_sec": 0.12,
+      "fixed_duration_sec": 666,
+      "adaptive_duration_sec": 666,
+      "wait_improvement_pct": 9.77,
+      "travel_improvement_pct": 0.43,
+      "period_sec": 4,
+      "vehicles": 150
+    }
+  ]
+}

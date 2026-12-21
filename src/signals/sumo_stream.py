@@ -1,12 +1,19 @@
 """
-streaming sumo adaptive controller. runs continuously, exposes state via shared dict.
-each "episode" is one 600-sec demand window; restarts in a loop for the dashboard.
+streaming sumo adaptive controller for the live dashboard. runs continuously and
+exposes its state through a lock-protected dict. each "episode" is one 600 s
+demand window on the synthetic junction; episodes restart in a loop.
+
+the switching rule is the same one run_adaptive.py benchmarks (controllers.should_switch).
+this file only handles the live parts: shared state, pacing and the preempt request.
 """
 import threading
 import time
 from pathlib import Path
 from typing import Optional
+
 import traci
+
+from controllers import should_switch
 
 NETWORK_DIR = Path(__file__).parent / "network"
 SUMOCFG = NETWORK_DIR / "simulation.sumocfg"
@@ -14,10 +21,27 @@ SUMOCFG = NETWORK_DIR / "simulation.sumocfg"
 TLS_ID = "center"
 NS_GREEN_PHASE = 0
 EW_GREEN_PHASE = 2
-MIN_GREEN = 10
-MAX_GREEN = 50
+GREEN_PHASES = (NS_GREEN_PHASE, EW_GREEN_PHASE)
+PREEMPT_HOLD_SEC = 20
+STEP_SLEEP_SEC = 0.1   # 10x faster than real time, so an episode takes about a minute
 
 PHASE_NAME = {0: "NS_GREEN", 1: "NS_YELLOW", 2: "EW_GREEN", 3: "EW_YELLOW"}
+
+
+def preempt_action(phase_now, target_phase):
+    """what to do this step to serve a preempt request.
+
+    returns ("hold", None) if the target green is showing, ("yellow", phase) if the
+    other green is showing and should be ended now, or ("wait", None) during a yellow,
+    which cannot be skipped. a yellow that leads to the wrong green is followed by one
+    step of that green before the next call ends it, so the wrong direction can get a
+    brief green. the sumo program is not rewritten to avoid that.
+    """
+    if phase_now == target_phase:
+        return "hold", None
+    if phase_now in GREEN_PHASES:
+        return "yellow", phase_now + 1
+    return "wait", None
 
 
 class SumoStream:
@@ -31,7 +55,7 @@ class SumoStream:
             "queue_total": 0,
             "vehicles_active": 0,
             "vehicles_arrived": 0,
-            "total_wait_accum": 0.0,
+            "avg_wait_now_sec": 0.0,   # mean current waiting time of vehicles in the network
             "switch_decisions": 0,
             "preempt_active": False,
             "preempt_direction": None,
@@ -62,15 +86,17 @@ class SumoStream:
             self._run_one_episode(episode)
 
     def _run_one_episode(self, episode: int):
-        sumo_cmd = ["sumo", "-c", str(SUMOCFG), "--no-warnings", "true", "--no-step-log", "true"]
-        traci.start(sumo_cmd)
+        traci.start(["sumo", "-c", str(SUMOCFG), "--no-warnings", "true", "--no-step-log", "true"])
+        arrived = 0
         with self._lock:
             self._state["running"] = True
             self._state["episode"] = episode
+            self._state["vehicles_arrived"] = 0
 
         green_started = 0
+        prev_phase = None
         switches = 0
-        total_wait_accum = 0.0
+        pending_target = None    # preempt requested but target green not showing yet
         preempt_until = 0
         preempt_dir = None
 
@@ -79,73 +105,69 @@ class SumoStream:
             while traci.simulation.getMinExpectedNumber() > 0 and not self._stop:
                 traci.simulationStep()
                 step += 1
+                arrived += traci.simulation.getArrivedNumber()
 
-                ns_q_n = traci.edge.getLastStepHaltingNumber("n2c")
-                ns_q_s = traci.edge.getLastStepHaltingNumber("s2c")
-                ew_q_e = traci.edge.getLastStepHaltingNumber("e2c")
-                ew_q_w = traci.edge.getLastStepHaltingNumber("w2c")
-                ns_q = ns_q_n + ns_q_s
-                ew_q = ew_q_e + ew_q_w
+                q_n = traci.edge.getLastStepHaltingNumber("n2c")
+                q_s = traci.edge.getLastStepHaltingNumber("s2c")
+                q_e = traci.edge.getLastStepHaltingNumber("e2c")
+                q_w = traci.edge.getLastStepHaltingNumber("w2c")
+                ns_q, ew_q = q_n + q_s, q_e + q_w
 
                 vehs = traci.vehicle.getIDList()
-                # accumulate wait time delta (sum of current waits is fine for a live read)
-                sec_wait = sum(traci.vehicle.getWaitingTime(v) for v in vehs)
-                total_wait_accum += sec_wait
+                avg_wait = (sum(traci.vehicle.getWaitingTime(v) for v in vehs) / len(vehs)) if vehs else 0.0
 
                 phase_now = traci.trafficlight.getPhase(TLS_ID)
+                if phase_now in GREEN_PHASES and phase_now != prev_phase:
+                    green_started = step
 
-                # preempt handling
+                # preempt: a new request replaces any pending one
                 with self._lock:
                     req = self._preempt_request
                     self._preempt_request = None
                 if req in ("NS", "EW"):
-                    target_phase = NS_GREEN_PHASE if req == "NS" else EW_GREEN_PHASE
-                    if phase_now != target_phase:
-                        traci.trafficlight.setPhase(TLS_ID, phase_now + 1 if phase_now in (NS_GREEN_PHASE, EW_GREEN_PHASE) else phase_now)
-                    preempt_until = step + 20   # hold preempt for 20s
-                    preempt_dir = req
+                    pending_target = req
+                if pending_target:
+                    target = NS_GREEN_PHASE if pending_target == "NS" else EW_GREEN_PHASE
+                    action, nxt = preempt_action(phase_now, target)
+                    if action == "yellow":
+                        traci.trafficlight.setPhase(TLS_ID, nxt)
+                    elif action == "hold":
+                        # keep the target green up for the hold time, whatever the program had left
+                        traci.trafficlight.setPhaseDuration(TLS_ID, PREEMPT_HOLD_SEC)
+                        preempt_until = step + PREEMPT_HOLD_SEC
+                        preempt_dir = pending_target
+                        pending_target = None
 
                 in_preempt = step < preempt_until
 
-                # adaptive switching (skip during preempt)
-                if not in_preempt and phase_now in (NS_GREEN_PHASE, EW_GREEN_PHASE):
-                    green_elapsed = step - green_started
+                # adaptive switching (skipped while a preempt is pending or held)
+                if not in_preempt and not pending_target and phase_now in GREEN_PHASES:
                     is_ns = phase_now == NS_GREEN_PHASE
-                    my_q = ns_q if is_ns else ew_q
-                    other_q = ew_q if is_ns else ns_q
-                    if green_elapsed >= MAX_GREEN:
-                        traci.trafficlight.setPhase(TLS_ID, phase_now + 1)
-                        switches += 1
-                    elif green_elapsed >= MIN_GREEN and other_q > my_q * 1.5 and other_q >= 3:
+                    my_q, other_q = (ns_q, ew_q) if is_ns else (ew_q, ns_q)
+                    if should_switch(step - green_started, my_q, other_q) is not None:
                         traci.trafficlight.setPhase(TLS_ID, phase_now + 1)
                         switches += 1
 
-                # track green-start
-                if step > 1 and traci.trafficlight.getPhase(TLS_ID) in (NS_GREEN_PHASE, EW_GREEN_PHASE):
-                    if step == 1 or self._state.get("phase", -1) != traci.trafficlight.getPhase(TLS_ID):
-                        if traci.trafficlight.getPhase(TLS_ID) in (NS_GREEN_PHASE, EW_GREEN_PHASE):
-                            green_started = step
-
-                phase_now_after = traci.trafficlight.getPhase(TLS_ID)
+                prev_phase = phase_now
+                phase_after = traci.trafficlight.getPhase(TLS_ID)
 
                 with self._lock:
                     self._state.update({
                         "t": step,
-                        "phase": phase_now_after,
-                        "phase_name": PHASE_NAME.get(phase_now_after, "?"),
-                        "queue": {"n": ns_q_n, "s": ns_q_s, "e": ew_q_e, "w": ew_q_w},
+                        "phase": phase_after,
+                        "phase_name": PHASE_NAME.get(phase_after, "?"),
+                        "queue": {"n": q_n, "s": q_s, "e": q_e, "w": q_w},
                         "queue_total": ns_q + ew_q,
                         "vehicles_active": len(vehs),
-                        "vehicles_arrived": self._state["vehicles_arrived"] + traci.simulation.getArrivedNumber(),
-                        "total_wait_accum": round(total_wait_accum, 1),
+                        "vehicles_arrived": arrived,
+                        "avg_wait_now_sec": round(avg_wait, 1),
                         "switch_decisions": switches,
-                        "preempt_active": in_preempt,
-                        "preempt_direction": preempt_dir if in_preempt else None,
+                        "preempt_active": in_preempt or bool(pending_target),
+                        "preempt_direction": (preempt_dir if in_preempt else pending_target),
                         "preempt_until_step": preempt_until if in_preempt else 0,
                     })
 
-                # pace ~real-time (1 sumo step = 1 real second feels right for dashboard demos)
-                time.sleep(0.1)   # speed up 10x so the demo doesn't take 10 min per episode
+                time.sleep(STEP_SLEEP_SEC)
 
         finally:
             try:
@@ -154,4 +176,3 @@ class SumoStream:
                 pass
             with self._lock:
                 self._state["running"] = False
-                self._state["vehicles_arrived"] = 0  # reset counter for next episode

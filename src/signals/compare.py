@@ -1,34 +1,46 @@
 """
-prints the headline number: % improvement of adaptive over fixed.
+prints fixed vs adaptive for each network that has benchmark logs, from the
+files run_fixed.py and run_adaptive.py wrote.
+
+    python src/signals/compare.py
+
+these are single runs with sumo's default seed. for the spread over seeds and
+over traffic levels see benchmark.py.
 """
 import json
-from pathlib import Path
 
-HERE = Path(__file__).parent
-fixed = json.loads((HERE / "fixed_log.json").read_text())["summary"]
-adaptive = json.loads((HERE / "adaptive_log.json").read_text())["summary"]
+from simtools import HERE, improvement_pct
 
-print("\n=== FIXED ===")
-for k, v in fixed.items():
-    print(f"  {k}: {v}")
-print("\n=== ADAPTIVE ===")
-for k, v in adaptive.items():
-    print(f"  {k}: {v}")
+NETWORKS = {"synthetic junction": "", "real bengaluru junction": "_real"}
 
-f_wait = fixed["avg_wait_time_sec"]
-a_wait = adaptive["avg_wait_time_sec"]
-improvement = (f_wait - a_wait) / f_wait * 100 if f_wait > 0 else 0.0
 
-f_travel = fixed["avg_travel_time_sec"]
-a_travel = adaptive["avg_travel_time_sec"]
-travel_improvement = (f_travel - a_travel) / f_travel * 100 if f_travel > 0 else 0.0
+def load(controller, suffix):
+    path = HERE / f"{controller}_log{suffix}.json"
+    return json.loads(path.read_text())["summary"] if path.exists() else None
 
-f_clear = fixed["duration_sec"]
-a_clear = adaptive["duration_sec"]
-clear_imp = (f_clear - a_clear) / f_clear * 100 if f_clear > 0 else 0.0
 
-print("\n=== HEADLINE ===")
-print(f"avg wait time:     fixed {f_wait:>6}s  ->  adaptive {a_wait:>6}s   ({improvement:+.1f}%)")
-print(f"avg travel time:   fixed {f_travel:>6}s  ->  adaptive {a_travel:>6}s   ({travel_improvement:+.1f}%)")
-print(f"queue clear time:  fixed {f_clear:>6}s  ->  adaptive {a_clear:>6}s   ({clear_imp:+.1f}%)")
-print(f"trips completed:   fixed {fixed['completed_trips']:>6}     adaptive {adaptive['completed_trips']:>6}")
+def row(label, fixed, adaptive, unit="s"):
+    pct = improvement_pct(fixed, adaptive)
+    print(f"{label:<20} fixed {fixed:>9.2f}{unit}  ->  adaptive {adaptive:>9.2f}{unit}   ({pct:+.1f}%)")
+
+
+def main():
+    shown = 0
+    for name, suffix in NETWORKS.items():
+        fixed, adaptive = load("fixed", suffix), load("adaptive", suffix)
+        if not (fixed and adaptive):
+            continue
+        shown += 1
+        print(f"\n=== {name} ({fixed.get('sumo_version', 'sumo version not recorded')}) ===")
+        row("avg wait time", fixed["avg_wait_time_sec"], adaptive["avg_wait_time_sec"])
+        row("avg travel time", fixed["avg_travel_time_sec"], adaptive["avg_travel_time_sec"])
+        if "avg_depart_delay_sec" in fixed and "avg_depart_delay_sec" in adaptive:
+            row("avg depart delay", fixed["avg_depart_delay_sec"], adaptive["avg_depart_delay_sec"])
+        row("time to clear all", fixed["duration_sec"], adaptive["duration_sec"])
+        print(f"{'trips completed':<20} fixed {fixed['completed_trips']:>9}   ->  adaptive {adaptive['completed_trips']:>9}")
+    if not shown:
+        raise SystemExit("no logs found. run run_fixed.py and run_adaptive.py first.")
+
+
+if __name__ == "__main__":
+    main()

@@ -6,7 +6,9 @@
     "completed_trips": 1200,
     "avg_wait_time_sec": 1011.73,
     "avg_travel_time_sec": 1117.6,
-    "switch_decisions": 60
+    "avg_depart_delay_sec": 173.96,
+    "switch_decisions": 60,
+    "sumo_version": "SUMO 1.26.0"
   },
   "decisions": [
     {

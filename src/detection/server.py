@@ -1,19 +1,24 @@
 """
-fastapi server: runs pipeline in background, exposes rest + websocket api.
+fastapi server: runs the vision pipeline and the sumo controller in background
+threads and exposes a rest, websocket and mjpeg api.
+
+set TRAFFICSENSE_WORKERS=0 to start the api without the background threads. the
+tests do this, so they need neither torch, a video, nor sumo.
 """
 import asyncio
 import json
+import os
+import sys
+import time
+import traceback
+from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Thread, Lock
-import time
-import cv2
+
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, JSONResponse
 
-from pipeline_stream import PipelineStream, FrameState
-
-import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "signals"))
 from sumo_stream import SumoStream
 
@@ -21,8 +26,35 @@ ROOT = Path(__file__).resolve().parents[2]
 VIDEO = ROOT / "data/videos/traffic_sample.mp4"
 CALIB = ROOT / "outputs/calibration.json"
 MODEL = ROOT / "models/yolov8s.pt"
+# when the local weights are missing, ultralytics downloads this one by name
+MODEL_FALLBACK = "yolov8s.pt"
 
-app = FastAPI(title="TrafficSense API")
+DEFAULT_FRAME_WIDTH = 1280
+
+
+def direction_for_x(cx, frame_width=DEFAULT_FRAME_WIDTH):
+    """demo mapping from an incident's horizontal position to a signal axis.
+
+    the camera video and the sumo junction are unrelated, so this is arbitrary:
+    the left half of the frame asks for NS green, the right half for EW green.
+    """
+    return "NS" if cx < frame_width / 2 else "EW"
+
+
+def workers_enabled():
+    return os.environ.get("TRAFFICSENSE_WORKERS", "1") != "0"
+
+
+@asynccontextmanager
+async def lifespan(app):
+    if workers_enabled():
+        Thread(target=_pipeline_thread, daemon=True).start()
+        Thread(target=sumo.run_forever, daemon=True).start()
+    yield
+    sumo.stop()
+
+
+app = FastAPI(title="TrafficSense API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -32,14 +64,35 @@ app.add_middleware(
 
 # shared mutable state
 state_lock = Lock()
-current: FrameState | None = None
+current = None   # latest FrameState from the pipeline
+frame_width = DEFAULT_FRAME_WIDTH
+pipeline_error: str | None = None
 events_log: list = []
 event_subscribers: list[asyncio.Queue] = []
 
 def _pipeline_thread():
-    global current
+    global pipeline_error
+    try:
+        _run_pipeline()
+    except Exception as exc:
+        # keep the reason so /summary can show it instead of "warming up" forever
+        pipeline_error = f"{type(exc).__name__}: {exc}"
+        traceback.print_exc()
+
+
+def _run_pipeline():
+    global current, frame_width
     print(f"[pipeline] starting on {VIDEO.name}")
-    stream = PipelineStream(VIDEO, CALIB, MODEL)
+    for path, hint in ((VIDEO, "put a traffic video there"),
+                       (CALIB, "run src/detection/calibrate.py first")):
+        if not path.exists():
+            raise FileNotFoundError(f"{path.relative_to(ROOT)} not found ({hint})")
+    # imported here because it pulls in torch and ultralytics
+    from pipeline_stream import PipelineStream
+
+    model = MODEL if MODEL.exists() else MODEL_FALLBACK
+    stream = PipelineStream(VIDEO, CALIB, model)
+    frame_width = stream.width
     last_emit = time.time()
     target_dt = 1.0 / stream.fps_in
     last_frame_idx = -1
@@ -66,7 +119,7 @@ def _pipeline_thread():
                 if high_events:
                     e = high_events[0]
                     cx = e.get("position", [0, 0])[0]
-                    direction = "NS" if cx < 640 else "EW"
+                    direction = direction_for_x(cx, frame_width)
                     sumo.request_preempt(direction)
                     print(f"[AUTO-PREEMPT] {e['event_type']} severity={e['severity']} -> {direction}")
                 # notify subscribers without blocking
@@ -84,10 +137,15 @@ def _pipeline_thread():
 
 sumo = SumoStream()
 
-@app.on_event("startup")
-def start_threads():
-    Thread(target=_pipeline_thread, daemon=True).start()
-    Thread(target=sumo.run_forever, daemon=True).start()
+@app.get("/health")
+def health():
+    return {
+        "status": "error" if pipeline_error else "ok",
+        "workers_enabled": workers_enabled(),
+        "pipeline_error": pipeline_error,
+        "pipeline_running": current is not None,
+        "signal_running": sumo.state["running"],
+    }
 
 @app.get("/signal/state")
 def signal_state():
@@ -149,7 +207,7 @@ def fake_incident(direction: str = "NS"):
         "severity": "HIGH",
         "speed_kmh": 2.0,
         "median_speed_kmh": 30.0,
-        "position": [200 if direction.upper() == "NS" else 1000, 400],
+        "position": [frame_width * 0.25 if direction.upper() == "NS" else frame_width * 0.75, 400],
     }
     with state_lock:
         events_log.append(fake)
@@ -163,12 +221,14 @@ def fake_incident(direction: str = "NS"):
 
 @app.get("/")
 def root():
-    return {"name": "TrafficSense", "endpoints": ["/summary", "/events", "/frame.jpg", "/ws/stream"]}
+    return {"name": "TrafficSense", "endpoints": ["/health", "/summary", "/events", "/frame.jpg", "/stream.mjpg", "/ws/stream", "/signal/state", "/signal/comparison", "/signal/preempt", "/debug/fake_incident"]}
 
 @app.get("/summary")
 def summary():
     with state_lock:
         if current is None:
+            if pipeline_error:
+                return JSONResponse({"status": "error", "detail": pipeline_error}, status_code=503)
             return JSONResponse({"status": "warming_up"}, status_code=503)
         return {
             "frame_idx": current.frame_idx,
